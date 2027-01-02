@@ -12,7 +12,7 @@ from tests.support.a2a import expert
 
 from octop.api.a2a import build_a2a_app
 from octop.cli.main import cli
-from octop.infra.a2a.client import call, peer_url, send, task
+from octop.infra.a2a.client import call, peer_headers, peer_url, send, task
 from octop.infra.gateway.process.message_keys import conversation_api_user_id
 from octop.infra.gateway.threads import ThreadRegistry
 
@@ -206,8 +206,51 @@ async def test_card_cannot_forward_token_to_another_origin(monkeypatch):
         httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw)
     )
     with pytest.raises(ValueError, match="origin"):
-        await ask("private")
+        await ask("private", headers={"X-Client-Key": "private-header"})
     assert calls == ["peer.example"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-User": "abc\r\nInjected: value"},
+        {"Host": "elsewhere"},
+        {"Authorization": "delegate"},
+        {"A2A-Version": "2.0"},
+        {"Cookie": "a"},
+        {"X-Forwarded-For": "local"},
+        {"X-HTTP-Method-Override": "PUT"},
+        {"X-Test-Bin": "value"},
+        {"X-Test": "one", "x-test": "two"},
+        {"x-bad:name": "invalid"},
+        {"X-Data": "non-ascii 利"},
+        {"X-A": ""},
+        {"X-Test": "a" * 513},
+        {f"X-{n}": "n" for n in range(9)},
+    ],
+)
+def test_peer_header_limits(headers):
+    with pytest.raises(ValueError, match="Invalid A2A"):
+        peer_headers(headers)
+
+
+def test_cli_private_headers(monkeypatch, tmp_path):
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    config = tmp_path / "headers.json"
+    config.write_text('{"X-Qwen-Agent-Id":"sensitive-value"}', encoding="utf-8")
+
+    async def send_peer(url, token, text, **kwargs):
+        assert kwargs["headers"] == {"x-qwen-agent-id": "sensitive-value"}
+        yield {"message": {"parts": [{"text": "ok"}]}}
+
+    monkeypatch.setattr("octop.cli.commands.a2a.send", send_peer)
+    args = ["a2a", "--headers-file", str(config), "send", BASE, "check"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0 and "ok" in result.output
+    assert "sensitive-value" not in result.output
+    config.write_text('{"Authorization":"sensitive-value"}', encoding="utf-8")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code != 0 and "sensitive-value" not in result.output
 
 
 def test_serve_requires_bearer_token(monkeypatch, tmp_path):

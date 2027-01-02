@@ -82,6 +82,67 @@ describe("A2A collaboration", () => {
     });
   });
 
+  it("previews a pasted Qwen grant without sending its raw payload", async () => {
+    vi.mocked(a2a.discover).mockResolvedValue({
+      ...card,
+      skills: [{ id: "id", name: "Qwen helper" }],
+    });
+    const renderClient = show(
+      <Connect saved={vi.fn()} close={vi.fn()} existingNames={[]} />,
+    );
+    const secret = "k".repeat(43);
+    const grant = {
+      endpoint: url + "/a2a/v1",
+      workspaceId: "workspace",
+      callerId: "caller",
+      agentId: "agent",
+      secret,
+    };
+    fill("a2a.address", JSON.stringify(grant));
+    expect(screen.getByLabelText("a2a.qwenShare")).toHaveAttribute(
+      "type",
+      "password",
+    );
+    expect(a2a.discover).not.toHaveBeenCalled();
+    fireEvent.click(button("a2a.probe"));
+    await screen.findByText("a2a.verified");
+    expect(a2a.discover).toHaveBeenCalledWith({
+      url,
+      token: secret,
+      headers: {
+        "x-qwen-workspace-id": "workspace",
+        "x-qwen-caller-id": "caller",
+        "x-qwen-agent-id": "agent",
+      },
+    });
+    expect(screen.getByLabelText("a2a.nickname")).toHaveValue("Qwen helper");
+    expect(JSON.stringify(renderClient.getQueryCache().getAll())).not.toContain(
+      secret,
+    );
+    fill("a2a.qwenShare", "malformed");
+    expect(button("a2a.probe")).toBeDisabled();
+    expect(screen.queryByText("a2a.verified")).not.toBeInTheDocument();
+  });
+
+  it("drops private custom header values and previous preview on an address change", async () => {
+    vi.mocked(a2a.discover).mockResolvedValue(card);
+    show(<Connect saved={vi.fn()} close={vi.fn()} existingNames={[]} />);
+    fireEvent.click(screen.getByRole("radio", { name: "a2a.customPeer" }));
+    fill("a2a.address", url);
+    fill("a2a.headerName", "X-Agent-Id");
+    fill("a2a.headerValue", "private-value");
+    fireEvent.click(button("a2a.probe"));
+    await screen.findByText("a2a.verified");
+    expect(a2a.discover).toHaveBeenCalledWith({
+      url,
+      headers: { "x-agent-id": "private-value" },
+    });
+    fill("a2a.address", "https://different.example");
+    expect(screen.getByLabelText("a2a.headerValue")).toHaveValue("");
+    expect(button("a2a.probe")).toBeDisabled();
+    expect(screen.queryByText("a2a.verified")).not.toBeInTheDocument();
+  });
+
   it("offers to update a recognized invitation without spending it before confirmation", async () => {
     vi.mocked(a2a.discover).mockResolvedValue(card);
     const address = "https://example.org/a2a/agent/" + "a".repeat(32);
@@ -169,6 +230,51 @@ describe("A2A collaboration", () => {
     fireEvent.click(screen.getByRole("radio", { name: "a2a.directoryTab" }));
     expect(screen.queryByText("a2a.issue")).not.toBeInTheDocument();
     expect(a2a.publish).not.toHaveBeenCalled();
+  });
+
+  it("prefers automatic selection and resets consent when private-only is chosen", async () => {
+    vi.mocked(a2a.publish).mockResolvedValue({
+      label: "Peer",
+      tailscale: true,
+      id: "k",
+      skills: [],
+      url: "https://node.demo.ts.net:18443/a2a/host/" + "a".repeat(32),
+      code: "i".repeat(43),
+    });
+    show(
+      <Publish
+        expert={{
+          name: "Local",
+          agent_id: "host",
+          kind: "managed",
+          links: [],
+          enabled: true,
+        }}
+        tailscaleReady
+        close={vi.fn()}
+        changed={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("radio", { name: "a2a.auto" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fill("a2a.label", "Peer");
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("radio", { name: "a2a.tailnetOnly" }));
+    expect(button("a2a.issue")).toBeDisabled();
+    expect(screen.queryByLabelText("a2a.recipient")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(button("a2a.issue"));
+    await screen.findByText("a2a.tailnetCopy");
+    expect(a2a.publish).toHaveBeenCalledWith(
+      "host",
+      "Peer",
+      [],
+      expect.any(Object),
+      true,
+      "tailscale",
+    );
   });
 
   it("exposes team progress to assistive technology", () => {

@@ -1,4 +1,4 @@
-"""Dedicated, opt-in A2A listener. Never mounted on the dashboard."""
+"""A2A service for standalone listeners and shared dashboard experts."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ from a2a.types import (
     TaskStatusUpdateEvent,
 )
 from a2a.types.a2a_pb2_grpc import add_A2AServiceServicer_to_server
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from a2a.utils.error_handlers import build_rest_error_payload
 from a2a.utils.errors import (
     A2AError,
@@ -54,6 +55,7 @@ from a2a.utils.errors import (
 )
 from a2a.utils.push_url_validator import validate_push_notification_url
 from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
+from starlette._utils import get_route_path
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
@@ -161,13 +163,20 @@ class _StreamingHandler(DefaultRequestHandler):
                 yield event
 
 
+# Some clients use one URL both to resolve the public card and to post JSON-RPC.
+_RPC_PATH = "/a2a"
+_RPC_DISCOVERY = _RPC_PATH + AGENT_CARD_WELL_KNOWN_PATH
+
+
 class _Bearer:
     def __init__(self, app: ASGIApp, authenticate: Callable[[str], Awaitable[bool]]) -> None:
         self.app = app
         self.authenticate = authenticate
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] == "/.well-known/agent-card.json":
+        # Starlette preserves the full request path under a dashboard mount.
+        path = get_route_path(scope) if scope["type"] == "http" else None
+        if path is None or path in (AGENT_CARD_WELL_KNOWN_PATH, _RPC_DISCOVERY):
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
@@ -177,7 +186,7 @@ class _Bearer:
             )
             return
         error: A2AError | None = None
-        rpc = scope["path"] == "/a2a"
+        rpc = path == _RPC_PATH
         media = headers.get("content-type", "").split(";", 1)[0].strip().lower()
         accepted = {"application/json"} if rpc else {"application/json", "application/a2a+json"}
         if not supports_v1(headers.get("a2a-version", "")):
@@ -262,7 +271,9 @@ def build_a2a_app(
 
     base = httpx.URL(base_url)
     interfaces = [
-        AgentInterface(url=f"{base_url}/a2a", protocol_binding="JSONRPC", protocol_version="1.0"),
+        AgentInterface(
+            url=base_url + _RPC_PATH, protocol_binding="JSONRPC", protocol_version="1.0"
+        ),
         AgentInterface(url=base_url, protocol_binding="HTTP+JSON", protocol_version="1.0"),
     ]
     if grpc_port:
@@ -376,7 +387,8 @@ def build_a2a_app(
     app = Starlette(
         routes=[
             Route(discovery.path, discover, methods=["GET"]),
-            Route("/a2a", dispatcher.handle_requests, methods=["POST"]),
+            Route(_RPC_DISCOVERY, discover, methods=["GET"]),
+            Route(_RPC_PATH, dispatcher.handle_requests, methods=["POST"]),
             *(r for r in create_rest_routes(handler) if isinstance(r, Route)),
         ],
         middleware=[Middleware(_Bearer, authenticate=authenticate)],

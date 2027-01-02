@@ -125,6 +125,11 @@ async def listener(tmp_path, unused_tcp_port_factory, monkeypatch, request):
 
 
 async def test_tls_and_trust(listener):
+    path = "/.well-known/agent-card.json"
+    public = (await listener.http.get(path)).raise_for_status()
+    alias = (await listener.http.get("/a2a" + path)).raise_for_status()
+    assert alias.content == public.content
+    assert alias.headers["etag"] == public.headers["etag"]
     for port in (listener.port, listener.rpc_port):
         context = await asyncio.to_thread(ssl.create_default_context, cadata=listener.cert.decode())
         if port == listener.rpc_port:
@@ -446,11 +451,13 @@ async def test_tenant_and_version_from_selected_interface(monkeypatch, binding, 
 
     def capture_grpc(request, *, metadata, **kwargs):
         assert dict(metadata)["a2a-version"] == "1.0"
+        assert dict(metadata)["x-agent-id"] == "agent-1"
         assert MessageToDict(request).get("tenant") == (tenant or None)
         raise Captured
 
     async def capture_http(request):
         assert request.headers["A2A-Version"] == "1.0"
+        assert request.headers.get_list("x-agent-id") == ["agent-1"]
         if request.url.path == "/.well-known/agent-card.json":
             return httpx.Response(200, json=card)
         if binding == "JSONRPC":
@@ -484,4 +491,8 @@ async def test_tenant_and_version_from_selected_interface(monkeypatch, binding, 
         elif method not in {"ListTasks", "GetExtendedAgentCard"}:
             params.update(id="task")
         with pytest.raises(Captured):
-            await anext(call(base, TOKEN, method, params, binding=binding))
+            await anext(
+                call(
+                    base, TOKEN, method, params, binding=binding, headers={"X-Agent-Id": "agent-1"}
+                )
+            )

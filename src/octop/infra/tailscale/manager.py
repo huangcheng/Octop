@@ -22,6 +22,7 @@ from octop.infra.tailscale.lease import (
 )
 from octop.infra.tailscale.paths import TailscalePaths
 from octop.infra.tailscale.platform import platform_supported, unsupported_reason
+from octop.infra.tailscale.sharing import SETTING, Sharing
 from octop.infra.tailscale.ssh_config import ensure_ssh_config
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ class TailscaleManager:
         self._settings = settings_repo
         self._plugin_manager = plugin_manager
         self._daemon = TailscaleDaemon(self._ts_paths)
+        self.sharing = Sharing(self._ts_paths, lambda: self._daemon.status_json())
         self._lease: LeaseClaim | None = None
         self._renew_task: asyncio.Task[None] | None = None
         self._watch_task: asyncio.Task[None] | None = None
@@ -74,8 +76,34 @@ class TailscaleManager:
         async with self._lock:
             self._auth_url = None
             self._cancel_login_watch()
-            await asyncio.to_thread(self._daemon.stop)
+            await self._stop_node()
             await self._release_lease()
+
+    async def _sync_sharing(self) -> None:
+        if (
+            self._settings is not None
+            and self._lease
+            and self._daemon.running
+            and self.plugin_enabled
+            and await asyncio.to_thread(self._settings.get, SETTING) == "1"
+        ):
+            self.sharing.enabled = True
+            await self.sharing.refresh()
+        else:
+            await self.sharing.close()
+
+    async def set_sharing(self, enabled: bool) -> dict[str, Any]:
+        async with self._lock:
+            if self._settings is None or not self.plugin_enabled:
+                raise OctopError(ErrorCode.TAILSCALE_PLUGIN_DISABLED, "Plugin disabled")
+            if not self._lease or not self._daemon.running:
+                raise OctopError(ErrorCode.TAILSCALE_NOT_OWNER, "No active local node")
+            if enabled:
+                await asyncio.to_thread(self._settings.set, SETTING, "1")
+            else:
+                await asyncio.to_thread(self._settings.delete, SETTING)
+            await self._sync_sharing()
+            return await self.status()
 
     async def status(self) -> dict[str, Any]:
         supported = platform_supported()
@@ -87,6 +115,9 @@ class TailscaleManager:
         desired = is_desired(self._settings) if self._settings is not None else False
         lease = lease_snapshot(self._settings) if self._settings is not None else {"held": False}
         return {
+            "a2a_enabled": self.sharing.enabled,
+            "a2a_ready": bool(self.sharing.origin),
+            "a2a_issue": self.sharing.issue,
             "supported": supported,
             "unsupported_reason": reason,
             "plugin_enabled": self.plugin_enabled,
@@ -138,6 +169,7 @@ class TailscaleManager:
                 self._auth_url = None
                 await asyncio.to_thread(self._daemon.apply_stable_hostname)
                 await asyncio.to_thread(ensure_ssh_config, self._ts_paths)
+                await self._sync_sharing()
                 return await self.status()
 
             # Reuse an in-flight OAuth session. Calling ``tailscale up`` again
@@ -156,6 +188,8 @@ class TailscaleManager:
                 await asyncio.to_thread(ensure_ssh_config, self._ts_paths)
             else:
                 self._start_login_watch()
+            if progress.done:
+                await self._sync_sharing()
             return await self.status()
 
     def _start_login_watch(self) -> None:
@@ -179,6 +213,7 @@ class TailscaleManager:
             self._auth_url = None
             await asyncio.to_thread(self._daemon.stop_login)
             await asyncio.to_thread(ensure_ssh_config, self._ts_paths)
+            await self._sync_sharing()
             logger.info("Tailscale login completed; node is Running")
         except Exception:
             logger.exception("Tailscale login watch ended without Running")
@@ -189,11 +224,12 @@ class TailscaleManager:
         async with self._lock:
             if self._settings is not None:
                 set_desired(self._settings, False)
+                await asyncio.to_thread(self._settings.delete, SETTING)
             self._auth_url = None
             self._cancel_login_watch()
             if self._daemon.running:
                 await asyncio.to_thread(self._daemon.logout)
-            await asyncio.to_thread(self._daemon.stop)
+            await self._stop_node()
             await self._release_lease()
             return await self.status()
 
@@ -255,13 +291,14 @@ class TailscaleManager:
                             await asyncio.to_thread(ensure_ssh_config, self._ts_paths)
                         else:
                             self._start_login_watch()
+                await self._sync_sharing()
             except asyncio.CancelledError:
                 await asyncio.to_thread(self._daemon.stop_login)
                 raise
             except Exception:
                 logger.exception("failed to resume tailscaled")
                 # No lease without a daemon, and no daemon without a lease.
-                await asyncio.to_thread(self._daemon.stop)
+                await self._stop_node()
                 await self._release_lease()
 
     async def shutdown(self) -> None:
@@ -275,8 +312,12 @@ class TailscaleManager:
                 await task
         async with self._lock:
             self._cancel_login_watch()
-            await asyncio.to_thread(self._daemon.stop)
+            await self._stop_node()
             await self._release_lease()
+
+    async def _stop_node(self) -> None:
+        await self.sharing.close()
+        await asyncio.to_thread(self._daemon.stop)
 
     async def _acquire_lease(self) -> LeaseClaim | None:
         """Renew an in-process claim, otherwise claim a free/expired lease."""
@@ -319,7 +360,7 @@ class TailscaleManager:
                     if failures < _RENEW_FAILURE_LIMIT:
                         continue
                     logger.warning("tailscale lease renew failed repeatedly; stopping daemon")
-                    await asyncio.to_thread(self._daemon.stop)
+                    await self._stop_node()
                     self._lease = None
                     return
                 if updated is None:
@@ -336,11 +377,13 @@ class TailscaleManager:
                         if failures < _RENEW_FAILURE_LIMIT:
                             continue
                     logger.warning("lost Tailscale lease; stopping daemon")
-                    await asyncio.to_thread(self._daemon.stop)
+                    await self._stop_node()
                     self._lease = None
                     return
                 self._lease = updated
                 failures = 0
+                if self.sharing.enabled:
+                    await self.sharing.refresh()
         except asyncio.CancelledError:
             return
         except Exception:

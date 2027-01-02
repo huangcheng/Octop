@@ -29,6 +29,8 @@ export interface Skill {
   name: string;
 }
 export interface RemoteCard {
+  tailscale?: boolean;
+  route?: "direct" | "relay" | "unknown" | null;
   name: string;
   description: string;
   skills: Skill[];
@@ -37,6 +39,7 @@ export interface RemoteCard {
   expires_at?: number;
 }
 export interface Peer extends RemoteCard, Health {
+  header_names?: string[];
   source: Source;
   favorite: boolean;
   last_used: number;
@@ -45,6 +48,7 @@ export interface Peer extends RemoteCard, Health {
   enabled: boolean;
 }
 export interface Invitation {
+  tailscale?: boolean;
   policy?: Policy;
   expires_at?: number;
   claim_until?: number;
@@ -103,6 +107,7 @@ export interface Job {
 }
 interface Credentials {
   url: string;
+  headers?: Record<string, string>;
   token?: string;
   code?: string;
 }
@@ -118,7 +123,10 @@ const links = (agent: string) =>
   "/experts/" + encodeURIComponent(agent) + "/links";
 
 export const a2a = {
-  directory: () => request<{ experts: Profile[]; peers: Peer[] }>("/a2a"),
+  directory: () =>
+    request<{ experts: Profile[]; peers: Peer[]; tailscale_ready?: boolean }>(
+      "/a2a",
+    ),
   discover: (data: Credentials) => post<RemoteCard>("/discover", data),
   connect: (
     data: Credentials & { name: string; source?: Source; agent_id?: string },
@@ -133,7 +141,8 @@ export const a2a = {
     skills: string[],
     policy: Policy,
     pair: boolean,
-  ) => post<Issued>(links(agent), { label, skills, policy, pair }),
+    network: "auto" | "tailscale" | "current" = "auto",
+  ) => post<Issued>(links(agent), { label, skills, policy, pair, network }),
   rotate: (agent: string, id: string, pair: boolean) =>
     post<Issued>(
       links(agent) + "/" + encodeURIComponent(id) + "/rotate?pair=" + pair,

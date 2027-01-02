@@ -31,11 +31,13 @@ import { CopyValue, Panel, Section, useAction } from "./shared";
 
 export function Publish({
   expert,
+  tailscaleReady,
   draft,
   close,
   changed,
 }: {
   expert: Profile;
+  tailscaleReady?: boolean;
   draft?: Draft;
   close: () => void;
   changed: () => void;
@@ -55,6 +57,10 @@ export function Publish({
   const [label, setLabel] = useState(draft?.label ?? "");
   const [policy, setPolicy] = useState(() => defaults(expert, draft));
   const incompatible = !!draft?.mode && expert.kind !== "expert";
+  const [network, setNetwork] = useState<"auto" | "tailscale" | "current">(
+    "auto",
+  );
+  const tailscale = network === "tailscale";
   const [pair, setPair] = useState(true);
   const [delivery, setDelivery] = useState<Record<string, "invite" | "key">>(
     {},
@@ -105,6 +111,7 @@ export function Publish({
               icon={<UserPlus size={16} />}
               disabled={
                 incompatible ||
+                (tailscale && !tailscaleReady) ||
                 !label.trim() ||
                 !allowed ||
                 (policy.mode === "skills" && !selected.length) ||
@@ -114,7 +121,14 @@ export function Publish({
               onClick={() =>
                 run(async () =>
                   showKey(
-                    await a2a.publish(id, label.trim(), selected, policy, pair),
+                    await a2a.publish(
+                      id,
+                      label.trim(),
+                      selected,
+                      policy,
+                      pair,
+                      network,
+                    ),
                   ),
                 )
               }
@@ -131,6 +145,16 @@ export function Publish({
     >
       {issued ? (
         <>
+          {issued.tailscale && (
+            <Alert
+              type="info"
+              showIcon
+              message={t("a2a.tailnet")}
+              description={t(
+                issued.code ? "a2a.tailnetCopy" : "a2a.tailnetHint",
+              )}
+            />
+          )}
           {issued.code ? (
             <div className="space-y-4">
               <Alert
@@ -201,6 +225,7 @@ export function Publish({
               grant={(name) => {
                 setTab("invite");
                 setSelected([]);
+                setNetwork("auto");
                 setLabel(name);
                 setPolicy({ ...defaults(expert), recipient: name });
                 setAllowed(false);
@@ -230,7 +255,50 @@ export function Publish({
                     />
                   </label>
                   {incompatible && <p role="alert">{t("a2a.scopeConflict")}</p>}
+                  {(tailscaleReady || tailscale) && (
+                    <div className="space-y-2">
+                      <span>{t("a2a.network")}</span>
+                      <Segmented
+                        block
+                        aria-label={t("a2a.network")}
+                        value={network}
+                        options={[
+                          { value: "auto", label: t("a2a.auto") },
+                          {
+                            value: "tailscale",
+                            label: t("a2a.tailnetOnly"),
+                            disabled: !!policy.recipient,
+                          },
+                          { value: "current", label: t("a2a.regular") },
+                        ]}
+                        onChange={(v) => {
+                          setAllowed(false);
+                          setNetwork(
+                            v === "tailscale" || v === "current" ? v : "auto",
+                          );
+                        }}
+                      />
+                      {network === "auto" && !policy.recipient && (
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {t("a2a.autoHint")}
+                        </p>
+                      )}
+                      {tailscale && (
+                        <p
+                          role="status"
+                          className="text-xs leading-relaxed text-muted-foreground"
+                        >
+                          {t(
+                            tailscaleReady
+                              ? "a2a.tailnetHint"
+                              : "a2a.tailnetOff",
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <Permissions
+                    tailscale={tailscale}
                     expert={expert}
                     value={policy}
                     pair={pair}
@@ -310,6 +378,11 @@ export function Publish({
                   title={
                     <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
                       <span className="min-w-0 truncate">{link.label}</span>
+                      {link.tailscale && (
+                        <OctopCardState tone="info">
+                          {t("a2a.tailnetOnly")}
+                        </OctopCardState>
+                      )}
                       <OctopCardState
                         tone={
                           link.renewal

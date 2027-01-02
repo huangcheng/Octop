@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { invitation } from "./invite";
 import { Status } from "./Network";
-import { Alert, Button, Input, Select } from "@octop/ui";
+import { Alert, Button, Input, Segmented, Select } from "@octop/ui";
 import { useTranslation } from "react-i18next";
 import {
   a2a,
@@ -18,6 +18,13 @@ import {
 } from "lucide-react";
 import { OctopCardState } from "@/components/OctopCard";
 import { Panel, useAction } from "./shared";
+import { PeerHeaders } from "./PeerHeaders";
+import {
+  customHeaders,
+  qwenHeaders,
+  qwenShare,
+  type HeaderRow,
+} from "./peerCredentials";
 
 export function Connect({
   peer,
@@ -39,33 +46,52 @@ export function Connect({
   const { t } = useTranslation();
   const [url, setUrl] = useState(peer?.url ?? initial ?? "");
   const [token, setToken] = useState("");
+  const [mode, setMode] = useState<string>(() => {
+    const names = peer?.header_names ?? [];
+    if (names.length === 3 && qwenHeaders.every((key) => names.includes(key)))
+      return "qwen";
+    return names.length ? "custom" : "standard";
+  });
+  const [share, setShare] = useState("");
+  const [rows, setRows] = useState<HeaderRow[]>(
+    () => peer?.header_names?.map((name) => ({ name, value: "" })) ?? [],
+  );
   const [card, setCard] = useState<RemoteCard>();
   const [name, setName] = useState("");
   const { run, busy, notice, confirm } = useAction();
   const [source, setSource] = useState<Source>(peer?.source ?? "third_party");
-  const invite = invitation(url);
+  const invite = mode === "standard" ? invitation(url) : undefined;
+  const qwen = mode === "qwen" ? qwenShare(share) : undefined;
+  const headers = mode === "custom" ? customHeaders(rows) : undefined;
   const updating =
     peer ?? (invite && connections.find((item) => item.url === invite.url));
   const duplicate = !updating && existingNames.includes(name.trim());
-  const credentials = invite ?? {
-    url: url.trim(),
-    token: token.trim() || undefined,
-  };
+  const credentials = qwen ??
+    invite ?? {
+      url: url.trim(),
+      token: token.trim() || undefined,
+      ...(headers ? { headers } : {}),
+    };
+  const ready =
+    mode === "qwen" ? !!qwen : !!url.trim() && (mode !== "custom" || !!headers);
+  const wrongPeer = !!peer && ready && credentials.url !== peer.url;
+  const failure = invite
+    ? "a2a.invalidInvite"
+    : mode === "qwen"
+      ? "a2a.qwenFailed"
+      : "a2a.unreachable";
   const save = (chat: boolean) =>
-    run(
-      async () => {
-        const connected = await a2a.connect({
-          ...credentials,
-          ...(source === "third_party" || source === "organization"
-            ? {}
-            : { source }),
-          name: updating?.name ?? name.trim(),
-          agent_id: updating?.agent_id,
-        });
-        saved(connected, chat);
-      },
-      invite ? "a2a.invalidInvite" : "a2a.unreachable",
-    );
+    run(async () => {
+      const connected = await a2a.connect({
+        ...credentials,
+        ...(source === "third_party" || source === "organization"
+          ? {}
+          : { source }),
+        name: updating?.name ?? name.trim(),
+        agent_id: updating?.agent_id,
+      });
+      saved(connected, chat);
+    }, failure);
   return (
     <Panel
       icon={Link2}
@@ -94,17 +120,17 @@ export function Connect({
           <Button
             type="primary"
             icon={<Search size={15} />}
-            disabled={!url.trim() || (!!peer && credentials.url !== peer.url)}
+            disabled={!ready || wrongPeer}
             loading={busy}
             onClick={() =>
-              run(
-                async () => {
-                  const found = await a2a.discover(credentials);
-                  setCard(found);
-                  setName(updating?.name ?? found.name.slice(0, 64));
-                },
-                invite ? "a2a.invalidInvite" : "a2a.unreachable",
-              )
+              run(async () => {
+                const found = await a2a.discover(credentials);
+                setCard(found);
+                const label = qwen
+                  ? found.skills[0]?.name || found.name
+                  : found.name;
+                setName(updating?.name ?? label.slice(0, 64));
+              }, failure)
             }
           >
             {t("a2a.probe")}
@@ -116,46 +142,131 @@ export function Connect({
         if (!busy) close();
       }}
     >
-      {peer && changed && <Status peer={peer} changed={changed} />}
-      <p className="text-[13px] leading-relaxed text-muted-foreground">
-        {t("a2a.connectHint")}
-      </p>
-      <label className="block space-y-2">
-        <span>{t("a2a.address")}</span>
-        <Input
-          value={url}
-          autoComplete="off"
+      {peer && changed && !card && <Status peer={peer} changed={changed} />}
+      {!invite && (
+        <Segmented
+          block
           disabled={busy}
-          type={invite ? "password" : "text"}
-          placeholder="https://…"
-          onChange={(e) => {
-            setUrl(e.target.value);
+          aria-label={t("a2a.connectionType")}
+          value={mode}
+          onChange={(next) => {
+            setMode(next);
+            setShare("");
             setToken("");
+            setRows(next === "custom" ? [{ name: "", value: "" }] : []);
             setCard(undefined);
           }}
+          options={[
+            { value: "standard", label: t("a2a.standardPeer") },
+            { value: "qwen", label: "Qwen Code" },
+            { value: "custom", label: t("a2a.customPeer") },
+          ]}
         />
-      </label>
-      {invite ? (
-        <Alert
-          type="info"
-          showIcon
-          role="status"
-          description={t("a2a.invitedBy", { host: new URL(invite.url).host })}
-        />
+      )}
+      {mode === "qwen" ? (
+        <>
+          <p className="text-[13px] leading-relaxed text-muted-foreground">
+            {t("a2a.qwenHint")}
+          </p>
+          <label className="block space-y-2">
+            <span>{t("a2a.qwenShare")}</span>
+            <Input
+              type="password"
+              value={share}
+              autoComplete="new-password"
+              disabled={busy}
+              onChange={(e) => {
+                setShare(e.target.value);
+                setCard(undefined);
+              }}
+            />
+          </label>
+          {qwen ? (
+            <Alert
+              type="info"
+              showIcon
+              role="status"
+              description={t("a2a.qwenHost", { host: new URL(qwen.url).host })}
+            />
+          ) : (
+            share && (
+              <p role="alert" className="text-destructive">
+                {t("a2a.qwenInvalid")}
+              </p>
+            )
+          )}
+        </>
       ) : (
-        <label className="block space-y-2">
-          <span>{t("a2a.optionalKey")}</span>
-          <Input
-            type="password"
-            autoComplete="new-password"
-            disabled={busy}
-            value={token}
-            onChange={(e) => {
-              setToken(e.target.value);
-              setCard(undefined);
-            }}
-          />
-        </label>
+        <>
+          <p className="text-[13px] leading-relaxed text-muted-foreground">
+            {t("a2a.connectHint")}
+          </p>
+          <label className="block space-y-2">
+            <span>{t("a2a.address")}</span>
+            <Input
+              value={url}
+              autoComplete="off"
+              disabled={busy}
+              type={invite ? "password" : "text"}
+              placeholder="https://…"
+              onChange={(e) => {
+                const value = e.target.value;
+                if (/^\s*(?:curl\s|\{)/i.test(value)) {
+                  setMode("qwen");
+                  setShare(value);
+                  setUrl(peer?.url ?? "");
+                } else {
+                  setUrl(value);
+                }
+                setToken("");
+                setRows(rows.map((row) => ({ ...row, value: "" })));
+                setCard(undefined);
+              }}
+            />
+          </label>
+          {invite ? (
+            <Alert
+              type="info"
+              showIcon
+              role="status"
+              description={t("a2a.invitedBy", {
+                host: new URL(invite.url).host,
+              })}
+            />
+          ) : (
+            <label className="block space-y-2">
+              <span>{t("a2a.optionalKey")}</span>
+              <Input
+                type="password"
+                autoComplete="new-password"
+                disabled={busy}
+                value={token}
+                onChange={(e) => {
+                  setToken(e.target.value);
+                  setCard(undefined);
+                }}
+              />
+            </label>
+          )}
+          {mode === "custom" && (
+            <PeerHeaders
+              rows={rows}
+              busy={busy}
+              change={(next) => {
+                setRows(next);
+                setCard(undefined);
+              }}
+            />
+          )}
+          {mode === "custom" &&
+            !headers &&
+            rows.length > 0 &&
+            rows.every((row) => row.name && row.value) && (
+              <p role="alert" className="text-destructive">
+                {t("a2a.invalidHeaders")}
+              </p>
+            )}
+        </>
       )}
       {(!updating || (peer && peer.source !== "organization")) && (
         <label className="grid gap-1">
@@ -197,6 +308,12 @@ export function Connect({
               )}
             </div>
           </div>
+          {card.tailscale && (
+            <p className="text-muted-foreground">
+              {t("a2a.tailnet")} ·{" "}
+              {t("a2a.tailnetRoute." + (card.route ?? "unknown"))}
+            </p>
+          )}
           {card.policy && (
             <p>
               {t("a2a.modes." + card.policy.mode)} ·{" "}
@@ -237,9 +354,7 @@ export function Connect({
           {t("a2a.duplicate")}
         </p>
       )}
-      {peer && credentials.url !== peer.url && (
-        <p role="alert">{t("a2a.sameAddress")}</p>
-      )}
+      {wrongPeer && <p role="alert">{t("a2a.sameAddress")}</p>}
       {notice}
       {peer && (
         <div className="border-t border-border pt-4">

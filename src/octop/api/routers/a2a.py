@@ -12,15 +12,18 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from octop.api import a2a_routing
 from octop.api.a2a_publications import Publications
 from octop.api.deps import get_server, require_permission
 from octop.api.routers import a2a_network
 from octop.infra.a2a import RUNNER, is_remote
 from octop.infra.a2a.access import Policy, redeem, usage_day, valid_link
+from octop.infra.a2a.client import peer_headers
 from octop.infra.a2a.executor import PUBLISHABLE_KINDS, ExpertExecutor
 from octop.infra.a2a.peers import discover, endpoint, load_record, owned, save_record
 from octop.infra.agents.manager import AgentCreateSpec
 from octop.infra.errors import OctopError
+from octop.infra.tailscale.transport import is_tailnet
 from octop.infra.users.permissions import user_has_permission
 from octop.infra.utils.ssrf_guard import safe_request
 
@@ -37,6 +40,16 @@ class PeerInput(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
     token: SecretStr | None = None
     code: SecretStr | None = None
+    headers: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        description="Up to eight X- application headers for this peer only. Values are write-only.",
+    )
+
+    def custom_headers(self) -> dict[str, str]:
+        try:
+            return peer_headers({k: v.get_secret_value() for k, v in self.headers.items()})
+        except ValueError:
+            raise HTTPException(400, "a2a_invalid_headers") from None
 
 
 class SavePeer(PeerInput):
@@ -51,6 +64,8 @@ class Skill(BaseModel):
 
 
 class Card(BaseModel):
+    tailscale: bool = False
+    route: Literal["direct", "relay", "unknown"] | None = None
     name: str
     description: str
     skills: list[Skill]
@@ -60,6 +75,7 @@ class Card(BaseModel):
 
 
 class Peer(Card):
+    header_names: list[str] = Field(default_factory=list)
     favorite: bool = False
     last_used: int = 0
     source: str = "third_party"
@@ -79,7 +95,15 @@ class Invitation(BaseModel):
     skills: list[str] = Field(default_factory=list, max_length=100)
 
 
+class PublishInput(Invitation):
+    network: a2a_routing.Network = Field(
+        default="auto",
+        description="Prefer verified public HTTPS, use Tailscale when needed, or explicitly choose an address.",
+    )
+
+
 class Link(Invitation):
+    tailscale: bool = False
     expires_at: int = 0
     claim_until: int = 0
     usage: dict[str, Any] = Field(default_factory=dict)
@@ -105,6 +129,7 @@ class Profile(BaseModel):
 
 
 class Directory(BaseModel):
+    tailscale_ready: bool = False
     peers: list[Peer]
     experts: list[Profile]
 
@@ -129,7 +154,10 @@ class Audit(BaseModel):
 
 
 def _directory(server: Any, user: Any) -> Directory:
-    result = Directory(peers=[], experts=[])
+    manager = getattr(server, "tailscale_manager", None)
+    result = Directory(
+        peers=[], experts=[], tailscale_ready=bool(manager and manager.sharing.origin)
+    )
     repos = server.services.repos
     today = usage_day(server.services)
     for row in repos.agent_repo.list_by_user(user.id):
@@ -172,28 +200,58 @@ class Claim(BaseModel):
 
 
 def _redeem(
-    server: Any, agent: str, key: str, claim: Claim, uid: int | None = None
+    server: Any,
+    agent: str,
+    key: str,
+    claim: Claim,
+    uid: int | None = None,
+    *,
+    tailscale: bool = False,
 ) -> dict[str, Any]:
     repos = server.services.repos
     row = repos.agent_repo.get(agent)
     if not row:
         raise HTTPException(404)
-    return redeem(repos, row, key, claim.code.get_secret_value(), uid=uid, preview=claim.preview)
+    return redeem(
+        repos,
+        row,
+        key,
+        claim.code.get_secret_value(),
+        uid=uid,
+        preview=claim.preview,
+        tailscale=tailscale,
+    )
 
 
 @public.post("/a2a/{agent}/{key}/pair", include_in_schema=False)
 async def pair(
-    agent: str, key: str, body: Claim, response: Response, server: Any = Depends(get_server)
+    agent: str,
+    key: str,
+    body: Claim,
+    response: Response,
+    request: Request,
+    server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
-    return await asyncio.to_thread(_redeem, server, agent, key, body)
+    return await asyncio.to_thread(
+        _redeem, server, agent, key, body, tailscale=getattr(request.app.state, "tailnet", False)
+    )
 
 
 async def _card(
     body: PeerInput, request: Request, user: Any, server: Any, *, save: bool = False
 ) -> dict[str, Any]:
+    headers = body.custom_headers()
+    if body.code and headers:
+        raise HTTPException(400, "a2a_invalid_headers")
+    private = False
     try:
         address = endpoint(body.url)
+        private = is_tailnet(address)
+        manager = getattr(server, "tailscale_manager", None)
+        sharing = manager.sharing if manager and private else None
+        if private and (not sharing or not sharing.enabled):
+            raise HTTPException(409, "a2a_tailnet_unavailable")
         if body.code:
             code = body.code.get_secret_value()
             path = urlsplit(address).path
@@ -201,22 +259,35 @@ async def _card(
             if not match or body.token or not re.fullmatch(r"[\w-]{43}", code):
                 raise ValueError("invalid invitation")
             claim = Claim(code=body.code, preview=not save)
-            if address == str(request.base_url).rstrip("/") + path:
+            if not private and address == str(request.base_url).rstrip("/") + path:
                 card = await asyncio.to_thread(_redeem, server, match[1], match[2], claim, user.id)
                 card["local"] = True
             else:
-                response = await safe_request(
-                    "POST", address + "/pair", json={"code": code, "preview": not save}, timeout=12
-                )
+                payload = {"code": code, "preview": not save}
+                if sharing:
+                    response = await sharing.post(address, "pair", json=payload)
+                else:
+                    response = await safe_request(
+                        "POST", address + "/pair", json=payload, timeout=12
+                    )
                 raw = response.raise_for_status().json()
                 card = Card.model_validate(raw).model_dump()
+                card["tailscale"] = private
+                card["route"] = await sharing.route(address) if sharing else None
                 if save:
                     card["token"] = str(raw["token"])
             return card
-        return await discover(address, _credential(body))
+        info = await discover(address, _credential(body), headers=headers, sharing=sharing)
+        if sharing:
+            info.update(tailscale=True, route=await sharing.route(address))
+        return info
+    except HTTPException:
+        raise
     except PermissionError:
         raise HTTPException(400, "a2a_key_required") from None
     except Exception:
+        if private:
+            raise HTTPException(400, "a2a_tailnet_failed") from None
         raise HTTPException(400, "a2a_invite_invalid" if body.code else "a2a_unreachable") from None
 
 
@@ -272,10 +343,13 @@ async def connect(
                         raise HTTPException(409, "a2a_reconnect")
     started = time.monotonic()
     card = await _card(body, request, user, server, save=True)
+    headers = body.custom_headers()
     value = {
         **card,
         "url": address,
         "token": card.get("token") or _credential(body),
+        "headers": headers,
+        "header_names": list(headers),
         "source": "organization" if card.get("local") else body.source,
         "revision": secrets.token_hex(12),
         "status": "online",
@@ -283,6 +357,8 @@ async def connect(
         "latency_ms": int(1000 * (time.monotonic() - started)),
     }
     manager.remote_peers.local_app = request.app
+    node = getattr(server, "tailscale_manager", None)
+    manager.remote_peers.sharing = node.sharing if node else None
     if not body.agent_id:
         row = await manager.create(
             AgentCreateSpec(
@@ -347,7 +423,7 @@ async def skills(
 @router.post("/experts/{agent}/links", summary="Issue an invitation to one trusted caller")
 async def publish(
     agent: str,
-    body: Invitation,
+    body: PublishInput,
     request: Request,
     response: Response,
     user: Any = Depends(experts),
@@ -370,7 +446,10 @@ async def publish(
         raise HTTPException(400, "a2a_invalid_skill") from None
     response.headers["Cache-Control"] = "no-store"
     key = secrets.token_hex(16)
-    url = str(request.base_url).rstrip("/") + f"/a2a/{agent}/{key}"
+    base, private = await a2a_routing.choose_origin(
+        request, server, body.network, recipient=body.policy.recipient
+    )
+    url = base + f"/a2a/{agent}/{key}"
     return Issued.model_validate(
         await _publications(request).change(
             agent,
@@ -382,6 +461,7 @@ async def publish(
             skills=body.skills,
             policy=body.policy,
             pair=body.pair,
+            tailscale=private,
         )
     )
 

@@ -17,6 +17,7 @@ from octop.infra.users.permissions import user_has_permission
 
 if TYPE_CHECKING:
     from octop.infra.db.services import RepoBundle
+    from octop.infra.tailscale.sharing import Sharing
 
 ACTIVE = {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}
 PAUSED = {"TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"}
@@ -82,30 +83,69 @@ def endpoint(address: str) -> str:
     return str(peer_url(url)).rstrip("/")
 
 
-async def discover(url: str, token: str | None, *, local_app: Any = None) -> dict[str, Any]:
+async def discover(
+    url: str,
+    token: str | None,
+    *,
+    headers: dict[str, str] | None = None,
+    local_app: Any = None,
+    sharing: Sharing | None = None,
+) -> dict[str, Any]:
     async with asyncio.timeout(15):
         (card,) = [
-            r async for r in call(url, token, "GetAgentCard", {}, guarded=True, local_app=local_app)
+            r
+            async for r in call(
+                url,
+                token,
+                "GetAgentCard",
+                {},
+                guarded=True,
+                headers=headers,
+                local_app=local_app,
+                sharing=sharing,
+            )
         ]
-        if card.get("securityRequirements") and not token:
+        if card.get("securityRequirements") and not (token or headers):
             raise PermissionError
-        if token and card.get("capabilities", {}).get("extendedAgentCard"):
+        verified = bool(
+            (token or headers) and card.get("capabilities", {}).get("extendedAgentCard")
+        )
+        if verified:
             (card,) = [
                 r
                 async for r in call(
-                    url, token, "GetExtendedAgentCard", {}, guarded=True, local_app=local_app
+                    url,
+                    token,
+                    "GetExtendedAgentCard",
+                    {},
+                    guarded=True,
+                    headers=headers,
+                    local_app=local_app,
+                    sharing=sharing,
                 )
             ]
     if not str(card.get("name", "")).strip():
         raise ValueError("Missing peer name")
+    # Some peers repeat grant fields in the extended card (Qwen's skill ID
+    # is its agent header). Keep those values out of directory responses.
+    private = [v for v in (token, *(headers or {}).values()) if v]
+
+    def display(value: str, limit: int) -> str:
+        for credential in private:
+            if value == credential:
+                return ""
+            if len(credential) >= 8:
+                value = value.replace(credential, "…")
+        return value[:limit]
+
     return {
-        "name": card["name"][:80],
-        "description": card.get("description", "")[:500],
+        "name": display(card["name"], 80) or "A2A",
+        "description": display(card.get("description", ""), 500),
         "skills": [
-            {"name": s.get("name", "")[:120], "id": s.get("id", "")[:200]}
+            {"name": display(s.get("name", ""), 120), "id": display(s.get("id", ""), 200)}
             for s in card.get("skills", [])[:60]
         ],
-        "verified": bool(token and card.get("capabilities", {}).get("extendedAgentCard")),
+        "verified": verified,
     }
 
 
@@ -157,6 +197,7 @@ class RemotePeers:
         self.running: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
         self.local_app: Any = None
+        self.sharing: Sharing | None = None
         self._restored: dict[str, tuple[Any, str]] = {}
         self._lock = asyncio.Lock()
 
@@ -261,7 +302,9 @@ class RemotePeers:
             tid,
             guarded=True,
             cancel=cancel,
+            headers=peer.get("headers"),
             local_app=self.transport(peer),
+            sharing=self.sharing,
         )
         if doc.get("id") != tid:
             raise ValueError("Mismatched task")
@@ -297,7 +340,9 @@ class RemotePeers:
                 skill=skill,
                 guarded=True,
                 no_wait=True,
+                headers=peer.get("headers"),
                 local_app=self.transport(peer),
+                sharing=self.sharing,
             )
         ]
         if "task" in result:

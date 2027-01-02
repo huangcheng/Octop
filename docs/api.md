@@ -1,7 +1,7 @@
 # API Reference
 
 Dashboard routes are mounted under `/api`. A2A invitations use a separate
-`/a2a/` path on the same host. JSON unless otherwise noted; SSE
+`/a2a/` path on the dashboard host or the private Tailscale listener. JSON unless otherwise noted; SSE
 endpoints emit `text/event-stream`; chat turns use a WebSocket
 described in [Chat (WebSocket)](#chat-websocket).
 
@@ -187,7 +187,7 @@ These middleware settings apply the next time the expert starts.
 ## Cross-platform collaboration (A2A)
 
 Open **Experts → Cross-platform collaboration**. Both sides can use their
-existing dashboard without starting another listener.
+existing dashboard. Octop manages the optional private listener.
 
 1. In **Share an expert**, select an enabled native expert, managed expert
    or team you own. Choose permissions, duration and limits, then confirm.
@@ -220,6 +220,49 @@ existing dashboard without starting another listener.
    approximately every 25 seconds. Collaboration history omits message
    bodies and keys.
 
+### Connect to Qwen Code
+
+In Qwen Code 0.36.0, enable Agent Collaboration in a trusted workspace,
+start `qwen serve` and share the desired workspace agent. Copy the cURL
+example shown after sharing. Treat it as a secret.
+
+In **Remote experts → Connect → Qwen Code**, paste that example or the
+JSON grant. Octop reads the endpoint, secret and three IDs locally. It
+never executes the command or sends its example message. Check the host,
+test the connection and confirm the expert. For a new grant on the same
+server, open **Manage** on the existing connection and paste the new share.
+Use a reachable HTTPS origin for deployment. A loopback URL on someone
+else's computer will not reach their Qwen daemon.
+
+For peers requiring additional credentials, select **Custom**. The
+`/api/a2a/discover` and `/api/a2a/peers` bodies accept a `headers` object
+with up to eight distinct `X-` application headers. Values must contain
+1–512 printable ASCII characters without surrounding whitespace. Routing
+and protocol overrides are blocked. Octop sends these headers to that
+origin during discovery and subsequent calls. Credential values are
+encrypted with the connection. The peer list exposes `header_names`
+for re-entry. Changing the address clears the values. One-time Octop
+invites cannot be combined with custom headers.
+
+### Call Octop from QwenPaw
+
+Octop was tested with the CloudPaw A2A client from QwenPaw v2.3.1.post1.
+[CloudPaw documents support for Alibaba Cloud Skills Hub](https://github.com/agentscope-ai/QwenPaw/blob/v2.3.1.post1/plugins/bundle/cloudpaw/README.md#alibaba-cloud-skills-remote-agent-integration).
+Other versions may behave differently.
+
+1. Share an expert in Octop using **Address and access key (advanced)**.
+   Single-use invitation links require Octop's redemption step.
+2. Register an agent in CloudPaw. Set **Agent URL** to the expert address
+   with `/a2a` appended, such as `https://octop.example/a2a/{agent_id}/{key_id}/a2a`.
+   For a standalone listener on the same machine, use `http://127.0.0.1:9001/a2a`.
+3. Select **Bearer Token**, paste just the access key and choose an alias
+   such as `octop`. Send `/a2a octop Hello` to check access. Reading
+   the public card alone does not verify the key.
+
+CloudPaw uses one URL for discovery and JSON-RPC. Octop serves the same
+public card under both the expert address and the JSON-RPC URL. Clients
+that read `supportedInterfaces` can keep using the expert address.
+
 ### Permissions and limits
 
 Native sharing defaults to chat without tools or selectable skills. The
@@ -240,6 +283,35 @@ each invitation separately. When a replacement link matches a saved
 connection, preview it and confirm **Update connection**. The expert
 keeps its name, favorites and group. Tasks from the old connection
 will no longer appear.
+
+### Choosing a network for invitations
+
+`POST /api/a2a/experts/{agent}/links` accepts an optional `network` field.
+The server chooses an address before creating any invitation credentials.
+
+| Value | Address used |
+|---|---|
+| `auto` (default) | Prefer a verified public HTTPS origin, then the ready Tailscale listener. Keep the current web address when neither is available. |
+| `tailscale` | Require the private listener. Return 409 if it is unavailable. |
+| `current` | Use the dashboard address that received the request, including local development and intranet addresses. |
+
+When comparing routes, Octop checks `OCTOP_PUBLIC_BASE_URL` (or
+`public_base_url` in the configuration) if set, otherwise the current web
+origin. The check sends a random challenge to
+`/a2a/.well-known/octop-reachability/{nonce}` over HTTPS. Only public IPs
+are eligible. Redirects are refused. The response must match this installation
+within three seconds. No invitation code, bearer key or user content is sent.
+This measures reachability from the publishing server. Split DNS, a reverse
+proxy or hairpin routing may produce different results for the recipient.
+
+A named local recipient stays on the current instance. An existing link keeps
+its address through rotation and renewal. Issuing a new invitation allows a
+different route. Octop does not retry a dispatched task on another network.
+
+The dashboard directory reports `tailscale_ready`. Private links and connected
+peers have `tailscale: true`. A connection check updates `latency_ms` and
+`route` (direct, relay or unknown) without returning the plugin's device list.
+See [private expert collaboration](tailscale-plugin.md#private-expert-collaboration).
 
 ### Deployment and recovery
 

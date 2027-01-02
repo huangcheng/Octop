@@ -381,6 +381,15 @@
         <p class="hint" id="footer-hint"></p>
       </section>
 
+      <section class="card" aria-labelledby="sharing-label">
+        <div class="card-hd">
+          <h2 class="card-title" id="sharing-label"></h2>
+          <button type="button" class="btn" id="btn-sharing" role="switch"
+            aria-labelledby="sharing-label" aria-checked="false" disabled></button>
+        </div>
+        <p class="hint" id="sharing-hint" role="status"></p>
+      </section>
+
       <section class="card" id="peers-card" hidden>
         <div class="card-hd">
           <h2 class="card-title" id="peers-title"></h2>
@@ -423,6 +432,14 @@
           subtitle:
             "Join this whole Octop instance to your personal tailnet. Admin only.",
           subtitleOnline: "This instance is on your tailnet. Experts inherit reachability.",
+          sharing: "Allow private expert collaboration",
+          on: "On",
+          off: "Off",
+          sharingConnect: "Connect to Tailscale first.",
+          sharingOff: "Allow users to send and receive A2A invitations. Requires MagicDNS, HTTPS and access to port 18443. Only invited experts are reachable.",
+          sharingOn: "Ready. Open Experts → Collaboration to share an expert over Tailscale.",
+          sharingHttps: "To share experts from this node, enable MagicDNS and HTTPS certificates in your Tailscale admin console. Octop retries automatically.",
+          sharingError: "Private sharing is unavailable. Check Tailscale Serve and port 18443. Octop retries automatically.",
           connect: "Connect",
           connecting: "Connecting…",
           disconnect: "Disconnect",
@@ -465,6 +482,14 @@
           title: "Tailscale",
           subtitle: "将整台 Octop 实例加入你的个人 Tailscale 网络。仅管理员可操作。",
           subtitleOnline: "本实例已加入你的 tailnet，所有专家共享可达性。",
+          sharing: "允许专家私网协作",
+          on: "已开启",
+          off: "已关闭",
+          sharingConnect: "请先连接 Tailscale。",
+          sharingOff: "允许用户通过邀请接入和分享专家。需启用 MagicDNS 和 HTTPS，允许访问 18443 端口。仅开放获授权的专家。",
+          sharingOn: "已就绪。前往「专家 → 跨平台协作」，即可通过私有网络分享专家。",
+          sharingHttps: "请在 Tailscale 管理后台启用 MagicDNS 和 HTTPS 证书，才能通过私网分享专家。Octop 将自动重试。",
+          sharingError: "私网分享暂不可用。请检查 Tailscale Serve 和 18443 端口，Octop 将自动重试。",
           connect: "连接",
           connecting: "连接中…",
           disconnect: "断开",
@@ -757,6 +782,15 @@
         }
 
         const busy = Boolean(window.__tsBusy);
+        const sharing = document.getElementById("btn-sharing");
+        document.getElementById("sharing-label").textContent = t.sharing;
+        sharing.textContent = status.a2a_enabled ? t.on : t.off;
+        sharing.classList.toggle("primary", Boolean(status.a2a_enabled));
+        sharing.setAttribute("aria-checked", String(Boolean(status.a2a_enabled)));
+        sharing.disabled = busy || !status.plugin_enabled || (!online && !status.a2a_enabled);
+        document.getElementById("sharing-hint").textContent = !online ? t.sharingConnect
+          : !status.a2a_enabled ? t.sharingOff : status.a2a_ready ? t.sharingOn
+          : status.a2a_issue === "https" ? t.sharingHttps : t.sharingError;
         document.getElementById("btn-connect").disabled =
           busy || !status.supported || !status.plugin_enabled || online;
         document.getElementById("btn-disconnect").disabled =
@@ -844,6 +878,22 @@
           window.__tsBusy = false;
           showErr(err);
           refresh().catch(() => {});
+        }
+      };
+      document.getElementById("btn-sharing").onclick = async () => {
+        showErr(null);
+        const previous = window.__tsLastStatus;
+        if (!previous || window.__tsBusy) return;
+        window.__tsBusy = true;
+        render(previous);
+        try {
+          const status = await apiRequest("/tailscale/a2a", "POST", { enabled: !previous.a2a_enabled });
+          window.__tsBusy = false;
+          render(status);
+        } catch (err) {
+          window.__tsBusy = false;
+          render(previous);
+          showErr(err);
         }
       };
       document.getElementById("btn-disconnect").onclick = async () => {

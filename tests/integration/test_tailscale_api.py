@@ -59,6 +59,7 @@ async def test_status_describes_a_node_that_was_never_connected(env: Any) -> Non
     assert body["lease"]["held"] is False
     assert body["self"] is None
     assert body["peers"] == []
+    assert not body["a2a_enabled"] and not body["a2a_ready"]
 
 
 async def test_status_needs_a_signed_in_user(env: Any) -> None:
@@ -78,7 +79,9 @@ async def test_routes_need_the_plugin_management_permission(env_admin_alice: Any
 
     assert status.status_code == 403, status.text
     assert connect.status_code == 403, connect.text
-    assert disconnect.status_code == 403, disconnect.text
+    assert disconnect.status_code == 403
+    response = await client.post("/api/tailscale/a2a", headers=alice_auth, json={"enabled": True})
+    assert response.status_code == 403, disconnect.text
 
 
 async def test_connect_is_refused_until_the_plugin_is_enabled(

@@ -220,6 +220,7 @@ export default function Collaboration() {
                 <Publish
                   key={expert.agent_id}
                   expert={expert}
+                  tailscaleReady={q.data?.tailscale_ready}
                   draft={draft}
                   close={close}
                   changed={() => void q.refetch()}

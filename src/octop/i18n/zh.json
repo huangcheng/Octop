@@ -1,4 +1,7 @@
 {
+  "a2a_web": {
+    "private_invitation": "Octop · Tailscale\n\n请复制完整链接，粘贴到你的 Octop → 专家 → 跨平台协作 → 接入远程专家。"
+  },
   "a2a_cli": {
     "webhook_token": "请设置 OCTOP_A2A_WEBHOOK_TOKEN。",
     "authorization": "此操作需要专家所有者在 Octop 中授权。请在授权后继续任务，请勿在此发送凭证。",

@@ -38,6 +38,9 @@ class TailscaleLease(BaseModel):
 class TailscaleStatusResponse(BaseModel):
     supported: bool = Field(description="False outside Docker / Linux on amd64 or arm64.")
     unsupported_reason: str | None = None
+    a2a_enabled: bool = False
+    a2a_ready: bool = False
+    a2a_issue: str | None = None
     plugin_enabled: bool = Field(description="The built-in Tailscale plugin is switched on.")
     binaries_ready: bool = Field(description="tailscale and tailscaled are downloaded.")
     daemon_running: bool
@@ -75,6 +78,22 @@ async def tailscale_status(
     _user: Any = Depends(require_permission("plugins")),
 ) -> TailscaleStatusResponse:
     return TailscaleStatusResponse.model_validate(await _manager(server).status())
+
+
+class SharingSettings(BaseModel):
+    enabled: bool = Field(description="Allow private expert collaboration on this Tailscale node.")
+
+
+@router.post(
+    "/a2a", summary="Configure private A2A collaboration", response_model=TailscaleStatusResponse
+)
+async def configure_sharing(
+    body: SharingSettings,
+    server: OctopServer = Depends(get_server),
+    _user: Any = Depends(require_permission("plugins")),
+) -> TailscaleStatusResponse:
+    result = await _manager(server).set_sharing(body.enabled)
+    return TailscaleStatusResponse.model_validate(result)
 
 
 @router.post(

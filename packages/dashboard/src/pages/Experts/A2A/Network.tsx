@@ -20,7 +20,17 @@ export function Status({ peer, changed }: { peer: Peer; changed: () => void }) {
   return (
     <div className="space-y-2 rounded-lg border border-border p-3">
       <ConnectionState peer={peer} />{" "}
-      {peer.latency_ms != null && <span>{peer.latency_ms} ms</span>}
+      {peer.tailscale && (
+        <span>
+          {t("a2a.tailnet")} ·{" "}
+          {t("a2a.tailnetRoute." + (peer.route ?? "unknown"))}
+        </span>
+      )}
+      {peer.latency_ms != null && (
+        <span className="ml-2">
+          {t("a2a.probeTime", { ms: peer.latency_ms })}
+        </span>
+      )}
       <div className="text-xs text-muted-foreground">
         {peer.last_check > 0 && (
           <>

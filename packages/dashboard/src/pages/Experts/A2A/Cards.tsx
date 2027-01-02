@@ -134,6 +134,12 @@ export function PeerCard({
           <ShieldCheck size={14} />
           {p.policy ? t("a2a.modes." + p.policy.mode) : t("a2a.externalTerms")}
         </span>
+        {p.tailscale && (
+          <span>
+            {t("a2a.tailnetOnly")} ·{" "}
+            {t("a2a.tailnetRoute." + (p.route ?? "unknown"))}
+          </span>
+        )}
         {!!p.policy?.price_per_million && (
           <span>{t("a2a.rate", { amount: p.policy.price_per_million })}</span>
         )}

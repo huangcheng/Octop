@@ -48,6 +48,7 @@ def setup_dashboard():
     app = FastAPI(lifespan=publications.lifespan)
     app.state.publications = publications
     app.include_router(a2a.router, prefix="/api/a2a")
+    app.include_router(a2a.a2a_routing.public)
     app.include_router(a2a.public)
     app.mount("/a2a/{agent_id}/{key_id}", publications)
     app.dependency_overrides[a2a.experts] = lambda: owner
@@ -56,6 +57,41 @@ def setup_dashboard():
     app.dependency_overrides[a2a.a2a_network.connectors] = lambda: owner
     app.dependency_overrides[a2a.get_server] = lambda: server
     return app, repos, values, row, owner, account
+
+
+async def test_mounted_discovery_and_rpc_at_one_address(setup_dashboard):
+    app, *_ = setup_dashboard
+    path = "/api/a2a/experts/local/links"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://host.example"
+        ) as client,
+    ):
+        link = (
+            (await client.post(path, json={"label": "External client"})).raise_for_status().json()
+        )
+        base = link["url"]
+        rpc = base + "/a2a"
+        discovery = "/.well-known/agent-card.json"
+        version = {"A2A-Version": "1.0.0"}
+        public = (await client.get(base + discovery)).raise_for_status()
+        alias = (await client.get(rpc + discovery, headers=version)).raise_for_status()
+        assert public.json() == alias.json()
+        assert public.json()["description"] == "Example"
+        assert public.json()["supportedInterfaces"][0]["url"] == rpc
+        assert link["token"] not in public.text
+        assert (await client.get(base + "/extendedAgentCard", headers=version)).status_code == 401
+        assert (await client.get(base + "/tasks" + discovery, headers=version)).status_code == 401
+        payload = {"jsonrpc": "2.0", "id": 42, "method": "ListTasks", "params": {}}
+        assert (await client.post(rpc, json=payload, headers=version)).status_code == 401
+        auth = {"Authorization": "Bearer " + link["token"]}
+        rejected = (await client.post(rpc, json=payload, headers=auth)).json()
+        assert rejected["id"] == 42 and rejected["error"]["code"] == -32009
+        result = await client.post(rpc, json=payload, headers={**version, **auth})
+        assert "result" in result.raise_for_status().json()
+        assert (await client.delete(path + "/" + link["id"])).status_code == 200
+        assert (await client.get(rpc + discovery)).status_code == 404
 
 
 async def test_publication_lifecycle(setup_dashboard):
@@ -390,3 +426,182 @@ async def test_duplicate_invite_requires_explicit_reconnect(setup_dashboard):
         assert peers.load_record(repos, row)[1]["peer"]["token"] == "previous"
         body["url"] = "https://host.example?token=bad"
         assert (await client.post("/api/a2a/peers", json=body)).status_code == 400
+
+
+async def test_peer_headers_are_private_and_reused(setup_dashboard, monkeypatch):
+    app, repos, values, row, owner, _ = setup_dashboard
+    server = app.state.publications.server
+    row.agent_id, row.kind = "a2a-0123456789abcdef", "managed"
+    runtime = peers.RemotePeers(repos)
+    server.app_runtime.agent_registry = SimpleNamespace(remote_peers=runtime)
+    old, data = peers.load_record(repos, row)
+    url = "https://qwen.example"
+    data["peer"] = {"url": url}
+    peers.save_record(repos, row, old, data)
+    headers = {"x-qwen-agent-id": "private-identifier"}
+    calls = []
+
+    async def call(address, token, method, params, **options):
+        assert address == url and token == "private-token" and options["guarded"]
+        assert options["headers"] == headers
+        calls.append(method)
+        yield {
+            "name": "Remote",
+            "capabilities": {"extendedAgentCard": True},
+            "skills": [{"name": "Assistant", "id": "private-identifier"}],
+            "description": "Do not display private-token",
+        }
+
+    monkeypatch.setattr(peers, "call", call)
+
+    async def submit(address, token, text, **options):
+        assert address == url and options["headers"] == headers
+        yield {"task": {"id": "job", "status": {"state": "TASK_STATE_WORKING"}}}
+
+    async def inspect(address, token, tid, **options):
+        assert options["headers"] == headers and options["cancel"]
+        return {"id": tid, "status": {"state": "TASK_STATE_CANCELED"}}
+
+    monkeypatch.setattr(peers, "send", submit)
+    monkeypatch.setattr(peers, "task", inspect)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://host.example"
+    ) as client:
+        creds = {
+            "url": url,
+            "headers": {"X-Qwen-Agent-Id": "private-identifier"},
+            "token": "private-token",
+        }
+        for invalid in [{"headers": {"X-Original-URL": "private-identifier"}}, {"code": "b" * 43}]:
+            r = await client.post("/api/a2a/discover", json={**creds, **invalid})
+            assert r.status_code == 400 and "private-identifier" not in r.text
+        assert not calls
+        preview = await client.post("/api/a2a/discover", json=creds)
+        assert preview.raise_for_status().json()["verified"]
+        result = await client.post(
+            "/api/a2a/peers", json={**creds, "name": "Remote", "agent_id": row.agent_id}
+        )
+        assert result.raise_for_status().json()["header_names"] == list(headers)
+        for response in (result, preview, await client.get("/api/a2a")):
+            assert (
+                "private-token" not in response.text and "private-identifier" not in response.text
+            )
+        assert "private-identifier" not in str(values)
+        assert peers.peer_config(repos, row.agent_id, owner.id)["headers"] == headers
+        probe = await client.post(f"/api/a2a/peers/{row.agent_id}/probe")
+        assert probe.raise_for_status().json()["status"] == "online"
+        assert calls == ["GetAgentCard", "GetExtendedAgentCard"] * 3
+        await runtime.submit(row.agent_id, owner.id, "send")
+        canceled = await runtime.query(row.agent_id, owner.id, "job", cancel=True)
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.parametrize("configured", ["https://public.example/", ""])
+async def test_auto_publication_checks_this_web_before_issuing(
+    setup_dashboard, monkeypatch, configured
+):
+    app, *_ = setup_dashboard
+    server = app.state.publications.server
+    server.database_bound = True
+    server.config = SimpleNamespace(public_base_url=configured)
+    server.tailscale_manager = SimpleNamespace(
+        sharing=SimpleNamespace(origin="https://octop.example.ts.net:18443")
+    )
+    origin = configured.rstrip("/") or "https://dashboard.example"
+    path = "/api/a2a/experts/local/links"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://dashboard.example"
+    ) as client:
+
+        async def probe(url, **kwargs):
+            assert url.startswith(origin + "/a2a/.well-known/octop-reachability/")
+            assert not kwargs.get("headers")
+            response = (await client.get(url)).raise_for_status()
+            assert response.headers["cache-control"] == "no-store"
+            assert len(response.content) == 32
+            return url, response, response.content
+
+        monkeypatch.setattr(a2a.a2a_routing, "safe_get_limited", probe)
+        invite = (await client.post(path, json={"label": "auto"})).raise_for_status().json()
+        assert not invite["tailscale"] and invite["url"].startswith(origin + "/a2a/local/")
+        assert (await client.get("/a2a/.well-known/octop-reachability/invalid")).status_code == 404
+
+
+async def test_tailnet_experts_only_on_private_listener(setup_dashboard):
+    from octop.api.a2a_tailnet import private_app
+    from octop.api.app import _install_exception_handlers
+
+    app, repos, values, row, owner, _ = setup_dashboard
+    publications = app.state.publications
+    server = publications.server
+    origin = "https://octop.example.ts.net:18443"
+    _install_exception_handlers(app)
+    server.tailscale_manager = SimpleNamespace(sharing=SimpleNamespace(origin=origin))
+    server._started = True
+    private = private_app(server, publications, a2a.public)
+    publications.private = private
+    path = "/api/a2a/experts/local/links"
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+        ) as ui,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=private), base_url=origin) as mesh,
+    ):
+        for forbidden in ("/", "/api/a2a", "/api/docs", "/api/tailscale/status", "/openapi.json"):
+            assert (await mesh.get(forbidden)).status_code == 404
+        assert "Copy" in (await mesh.get("/join-expert", headers={"Accept-Language": "en"})).text
+        assert (
+            "接入远程专家"
+            in (await mesh.get("/join-expert", headers={"Accept-Language": "zh"})).text
+        )
+        invite = (
+            (await ui.post(path, json={"label": "auto", "pair": True, "policy": {"mode": "chat"}}))
+            .raise_for_status()
+            .json()
+        )
+        assert invite["tailscale"] and invite["url"].startswith(origin + "/a2a/local/")
+        public = (
+            (await ui.post(path, json={"network": "current", "label": "web"}))
+            .raise_for_status()
+            .json()
+        )
+        assert not public["tailscale"]
+        assert (await mesh.get(public["url"] + "/.well-known/agent-card.json")).status_code == 404
+        url = invite["url"]
+        discovery = url + "/a2a/.well-known/agent-card.json"
+        assert (await mesh.get(discovery)).status_code == 200
+        assert (await ui.get(discovery)).status_code == 404
+        code = {"code": invite["code"], "preview": False}
+        assert (await ui.post(url + "/pair", json=code)).status_code == 404
+        claim = (await mesh.post(url + "/pair", json=code)).raise_for_status().json()
+        assert (await mesh.post(url + "/pair", json=code)).status_code == 404
+        auth = {"Authorization": "Bearer " + claim["token"], "A2A-Version": "1.0"}
+        assert (
+            await mesh.post(url + "/control", headers=auth, json={"action": "renew"})
+        ).status_code == 200
+        assert (
+            await ui.post(url + "/control", headers=auth, json={"action": "renew"})
+        ).status_code == 403
+        request = {
+            "message": {"messageId": "private-1", "role": "ROLE_USER", "parts": [{"text": "hello"}]}
+        }
+        result = (
+            (await mesh.post(url + "/message:send", json=request, headers=auth))
+            .raise_for_status()
+            .json()
+        )
+        assert result["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert (await ui.post(url + "/message:send", json=request, headers=auth)).status_code == 404
+        assert (await ui.get(url + "/.well-known/agent-card.json")).status_code == 404
+        assert (await ui.delete(path + "/" + invite["id"])).status_code == 200
+        assert (
+            await mesh.post(url + "/message:send", json=request, headers=auth)
+        ).status_code == 404
+        server.tailscale_manager.sharing.origin = None
+        assert (
+            await ui.post(path, json={"label": "private", "network": "tailscale"})
+        ).status_code == 409
+        assert (
+            await ui.post(path, json={"label": "bad", "network": "unspecified"})
+        ).status_code == 422

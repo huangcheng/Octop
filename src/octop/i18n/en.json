@@ -1,4 +1,7 @@
 {
+  "a2a_web": {
+    "private_invitation": "Octop · Tailscale\n\nCopy the full link into your Octop under Experts → Cross-platform collaboration → Connect a remote expert."
+  },
   "a2a_cli": {
     "webhook_token": "Set OCTOP_A2A_WEBHOOK_TOKEN.",
     "authorization": "The expert owner must authorize this action in Octop. Continue the task afterwards. Do not send credentials here.",

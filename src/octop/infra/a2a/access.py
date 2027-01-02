@@ -65,13 +65,21 @@ def issue(link: dict[str, Any], *, pair: bool, now: int) -> dict[str, Any]:
 
 
 def redeem(
-    repos: Any, row: Any, key: str, code: str, *, uid: int | None = None, preview: bool = False
+    repos: Any,
+    row: Any,
+    key: str,
+    code: str,
+    *,
+    uid: int | None = None,
+    preview: bool = False,
+    tailscale: bool = False,
 ) -> dict[str, Any]:
     old, data = load_record(repos, row)
     link = data["links"].get(key)
     now = int(time.time())
     if (
         not link
+        or bool(link.get("tailscale")) != tailscale
         or not row.enabled
         or not valid_link(link, now)
         or not permits(repos.user_repo.get(row.user_id), "experts")

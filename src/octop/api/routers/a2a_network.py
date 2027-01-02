@@ -16,8 +16,10 @@ from pydantic import BaseModel, Field
 from octop.api.deps import get_server, require_permission
 from octop.infra.a2a import is_remote
 from octop.infra.a2a.access import valid_link
+from octop.infra.a2a.client import peer_headers
 from octop.infra.a2a.executor import PUBLISHABLE_KINDS
 from octop.infra.a2a.peers import discover, load_record, owned, peer_config, permits, save_record
+from octop.infra.tailscale.transport import is_tailnet
 from octop.infra.utils.ssrf_guard import safe_request
 
 experts = require_permission("experts")
@@ -163,15 +165,26 @@ async def probe(server: Any, agent: str, uid: int) -> dict[str, Any]:
     try:
         runtime = server.app_runtime.agent_registry.remote_peers
         async with asyncio.timeout(7):
-            card = await discover(peer["url"], peer["token"], local_app=runtime.transport(peer))
+            card = await discover(
+                peer["url"],
+                peer["token"],
+                headers=peer.get("headers"),
+                local_app=runtime.transport(peer),
+                sharing=runtime.sharing,
+            )
         if not card["verified"]:
             state = "public"
     except Exception:
         state = "expired" if not valid_link(peer) else "offline"
-        if state == "offline" and peer["token"]:
+        if state == "offline" and (peer["token"] or peer.get("headers")):
             try:
                 async with asyncio.timeout(4):
-                    await discover(peer["url"], None, local_app=runtime.transport(peer))
+                    await discover(
+                        peer["url"],
+                        None,
+                        local_app=runtime.transport(peer),
+                        sharing=runtime.sharing,
+                    )
                 state = "auth"
             except PermissionError:
                 state = "auth"
@@ -184,6 +197,12 @@ async def probe(server: Any, agent: str, uid: int) -> dict[str, Any]:
         else None,
         "status": state,
     }
+    if peer.get("tailscale"):
+        changes["route"] = (
+            await runtime.sharing.route(peer["url"])
+            if runtime.sharing and state == "online"
+            else "unknown"
+        )
     if state in {"online", "public"}:
         changes["watch"] = False
     await asyncio.to_thread(update_peer, repos, agent, uid, changes)
@@ -202,7 +221,9 @@ class Control(BaseModel):
     task_id: str | None = None
 
 
-def _verify(repos: Any, agent: str, key: str, auth: str, renew: bool) -> None:
+def _verify(
+    repos: Any, agent: str, key: str, auth: str, renew: bool, tailscale: bool = False
+) -> None:
     row = repos.agent_repo.get(agent)
     if not row or not row.enabled:
         raise HTTPException(404)
@@ -210,6 +231,7 @@ def _verify(repos: Any, agent: str, key: str, auth: str, renew: bool) -> None:
     link = data["links"].get(key)
     if (
         not link
+        or bool(link.get("tailscale")) != tailscale
         or not auth.isascii()
         or not secrets.compare_digest("Bearer " + link["token"], auth)
     ):
@@ -230,6 +252,7 @@ async def control(
         key,
         request.headers.get("authorization", ""),
         body.action == "renew",
+        getattr(request.app.state, "tailnet", False),
     )
     if body.action != "renew":
         service = await request.app.state.publications.service(agent, key)
@@ -254,10 +277,16 @@ async def remote_control(server: Any, agent: str, uid: int, body: Control) -> No
     await runtime.restore(agent, uid)
     if body.action != "renew" and body.task_id not in runtime.tasks.get(agent, {}):
         raise HTTPException(404)
-    headers = {"Authorization": "Bearer " + peer["token"]}
+    headers = {**peer_headers(peer.get("headers")), "Authorization": "Bearer " + peer["token"]}
     url = peer["url"] + "/control"
     try:
-        if peer.get("local"):
+        if is_tailnet(peer["url"]):
+            if not runtime.sharing:
+                raise ValueError("Tailscale unavailable")
+            res = await runtime.sharing.post(
+                peer["url"], "control", json=body.model_dump(), headers=headers
+            )
+        elif peer.get("local"):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=runtime.transport(peer))
             ) as client:

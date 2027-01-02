@@ -16,7 +16,7 @@ from a2a.utils.signing import SignatureVerificationError
 from google.protobuf.json_format import ParseError
 
 from octop.i18n import normalize_locale, tr
-from octop.infra.a2a.client import BINDINGS, METHODS, call, peer_url, send, task
+from octop.infra.a2a.client import BINDINGS, METHODS, call, peer_headers, peer_url, send, task
 from octop.infra.errors import OctopError
 
 
@@ -42,6 +42,11 @@ class _Group(click.Group):
 
 
 @click.group(cls=_Group)
+@click.option(
+    "--headers-file",
+    type=click.File("r", encoding="utf-8"),
+    help="JSON object of private X- headers for the remote peer.",
+)
 @click.option("--binding", type=click.Choice(BINDINGS), help="Select a client transport.")
 @click.option(
     "--grpc-peer-port",
@@ -61,6 +66,7 @@ class _Group(click.Group):
 @click.pass_context
 def a2a(
     ctx: click.Context,
+    headers_file: Any,
     binding: str | None,
     grpc_peer_port: int | None,
     verify_key: Path | None,
@@ -68,6 +74,7 @@ def a2a(
 ) -> None:
     """Serve an expert or contact a remote A2A agent."""
     ctx.obj = {
+        "headers": peer_headers(json.load(headers_file)) if headers_file else {},
         "binding": binding,
         "ca_cert": ca_cert.read_bytes() if ca_cert else None,
         "grpc_port": grpc_peer_port,

@@ -301,6 +301,25 @@ async def test_connect_to_an_already_joined_node_needs_no_login(
     assert "apply_stable_hostname" in _daemon(manager).calls
 
 
+async def test_private_sharing_needs_owner_and_disconnect_forgets_opt_in(
+    manager: TailscaleManager, settings: SettingsRepo
+) -> None:
+    from octop.infra.tailscale.sharing import SETTING
+
+    with pytest.raises(OctopError) as error:
+        await manager.set_sharing(True)
+    assert error.value.code == ErrorCode.TAILSCALE_NOT_OWNER
+    _daemon(manager).state = "Running"
+    assert not (await manager.connect())["a2a_enabled"]
+    assert (await manager.set_sharing(True))["a2a_enabled"]
+    assert not manager.sharing.origin
+    await manager.on_plugin_enabled_changed(False)
+    assert not manager.sharing.enabled and settings.get(SETTING) == "1"
+    assert (await manager.connect())["a2a_enabled"]
+    await manager.disconnect()
+    assert not manager.sharing.enabled and settings.get(SETTING) is None
+
+
 async def test_connect_releases_the_lease_when_binaries_cannot_be_fetched(
     manager: TailscaleManager,
     settings: SettingsRepo,

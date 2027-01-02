@@ -1,4 +1,4 @@
-# Tailscale built-in plugin (v1)
+# Tailscale built-in plugin
 
 Join the **whole Octop instance** to one Tailscale tailnet so experts can reach
 private hosts (SSH, private MCP, MagicDNS names). It is opt-in: the plugin ships
@@ -6,7 +6,7 @@ with Octop but stays off until someone with plugin-management rights enables it.
 
 ## Decisions
 
-| Topic | v1 choice |
+| Topic | Choice |
 |-------|-----------|
 | Scope | One tailnet per Octop installation |
 | Who connects | Users with the `plugins` permission (admins always have it) |
@@ -104,16 +104,53 @@ Requirements and limits:
 - The expert must run on the host shell backend. A Docker or cloud sandbox
   cannot see `$OCTOP_HOME/tailscale`.
 - With several replicas, only experts on the lease owner can reach the tailnet.
-- Outbound only. Other tailnet devices cannot open connections to Octop.
+- Inbound access is off by default. Administrators can enable the dedicated
+  A2A listener described below.
+
+## Private expert collaboration
+
+1. Connect each Linux or Docker instance to Tailscale. Give the nodes distinct
+   names using `OCTOP_TAILSCALE_HOSTNAME` where needed.
+2. Enable MagicDNS and HTTPS certificates in the tailnet. Allow the participating
+   nodes to reach TCP port 18443 in the required directions. The publishing
+   node must have a certificate domain matching its MagicDNS name.
+3. In each instance's Tailscale app, enable **Allow private expert collaboration**.
+   Wait for the ready message. The plugin retries its listener on lease renewal
+   if HTTPS is still being configured.
+4. Use **Experts → Cross-platform collaboration → Share an expert**.
+   Automatic selection prefers a verified public HTTPS endpoint. Choose
+   **Private only** to require Tailscale. On the other instance, paste the
+   full invitation into **Connect a remote expert**. Share another expert
+   in the reverse direction for independent two-way authorization.
+
+Octop starts a foreground [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
+session on the managed socket. It forwards private HTTPS to a separate
+loopback application with expert routes and a short invitation help page.
+It exposes no dashboard, sign-in, management API or API docs. The default
+web listener rejects private invitations, including pairing and control
+operations. Public invitations are unavailable through the private listener.
+
+The outbound client matches the invitation host to an online Tailscale peer
+and dials its tailnet IP through the managed LocalAPI socket. TLS verifies
+the MagicDNS hostname. This requires no private network range in
+`OCTOP_SSRF_ALLOWLIST`. Octop uses the same expert permissions, limits and
+revocation checks on either network.
+
+The collaboration setting is independent of the plugin switch. Turning
+collaboration off stops the private listener and blocks new private calls.
+Disabling the plugin preserves the setting for restart. Disconnecting clears
+it. Revoke individual invitations to withdraw their credentials permanently.
+Only the replica holding the Tailscale lease can use the private network.
 
 ## API
 
-All three routes require the `plugins` permission.
+All four routes require the `plugins` permission.
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET` | `/api/tailscale/status` | Platform support, plugin switch, daemon state, AuthURL, this node and its peers |
 | `POST` | `/api/tailscale/connect` | Fetch binaries, start the daemon, begin or continue login |
+| `POST` | `/api/tailscale/a2a` | Set `enabled` to true or false for private expert collaboration |
 | `POST` | `/api/tailscale/disconnect` | Leave the tailnet and stop the daemon |
 
 `connect` answers `409 TAILSCALE_PLUGIN_DISABLED` while the plugin is off,
@@ -134,9 +171,9 @@ The dashboard's iframe sandbox includes `allow-popups-to-escape-sandbox` so that
 tab is an ordinary one. This applies to every iframe plugin app; see
 [plugin-apps.md](plugin-apps.md).
 
-## Not in v1
+## Limitations
 
 - macOS, Windows and Desktop packaging
 - TUN mode, which would remove the need for `ProxyCommand`
-- Inbound access to Octop over the tailnet, including Tailscale SSH
+- No general inbound access to Octop or Tailscale SSH
 - A Tailscale node per expert

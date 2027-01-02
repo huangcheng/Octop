@@ -1,5 +1,5 @@
 id: tailscale
-version: 0.1.5
+version: 0.2.0
 name: Tailscale
 description: Join this Octop instance to your Tailscale tailnet (admin, opt-in)
 kind: skill

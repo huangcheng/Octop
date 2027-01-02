@@ -124,9 +124,18 @@ export function useAction() {
             e instanceof ApiResponseError &&
               e.apiError?.code === "AGENT_NAME_TAKEN"
               ? "a2a.duplicate"
-              : e instanceof Error && e.message.includes("a2a_key_required")
-                ? "a2a.needKey"
-                : fallback,
+              : e instanceof Error &&
+                  e.message.includes("a2a_tailnet_unavailable")
+                ? "a2a.tailnetOff"
+                : e instanceof Error && e.message.includes("a2a_tailnet_failed")
+                  ? "a2a.tailnetFailed"
+                  : e instanceof Error &&
+                      e.message.includes("a2a_invalid_headers")
+                    ? "a2a.invalidHeaders"
+                    : e instanceof Error &&
+                        e.message.includes("a2a_key_required")
+                      ? "a2a.needKey"
+                      : fallback,
           ),
         );
       })

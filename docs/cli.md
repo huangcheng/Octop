@@ -262,6 +262,37 @@ slash commands. To request a direct agent message, set request metadata
 `{"octop.responseMode":"message"}`. A task is still used for interruptions,
 failures, continuations, immediate returns and push delivery.
 
+### Qwen Code and custom peer headers
+
+To contact a [Qwen Code workspace agent](https://github.com/QwenLM/qwen-code/blob/main/docs/design/2026-09-09-a2a-frozen-contract.md)
+from Octop, set `OCTOP_A2A_CLIENT_TOKEN` to the agent grant's secret.
+Keep the daemon's operator token private. Save the other grant fields
+in a private file outside your repository, for example `qwen-headers.json`.
+
+```json
+{
+  "X-Qwen-Workspace-Id": "WORKSPACE_ID",
+  "X-Qwen-Caller-Id": "CALLER_ID",
+  "X-Qwen-Agent-Id": "AGENT_ID"
+}
+```
+
+Use the discovery origin as `QWEN_ORIGIN`, without the trailing `/a2a/v1`.
+Qwen Code 0.36.0 advertises JSON-RPC and polling. Pass the same headers
+file for each operation.
+
+```sh
+octop a2a --headers-file qwen-headers.json call "$QWEN_ORIGIN" GetExtendedAgentCard
+octop a2a --headers-file qwen-headers.json send "$QWEN_ORIGIN" "Check the report" --no-wait
+octop a2a --headers-file qwen-headers.json task "$QWEN_ORIGIN" "$TASK_ID"
+```
+
+For the reverse direction, Qwen Code can use `octop a2a mcp` as a stdio
+MCP server. Give that subprocess the Octop invitation's address and
+`OCTOP_A2A_CLIENT_TOKEN`. Restrict the MCP server to `delegate` when
+that is the only tool needed. Qwen invokes MCP and Octop makes the A2A
+request. This bridge does not establish native outbound A2A support in Qwen.
+
 ### Receive push notifications
 
 On the agent, allow each exact public HTTPS destination with a repeatable

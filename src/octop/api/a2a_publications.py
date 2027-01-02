@@ -20,6 +20,7 @@ from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
 from octop.api.a2a import build_a2a_app
+from octop.api.a2a_tailnet import listen
 from octop.infra.a2a import history, is_remote
 from octop.infra.a2a.access import Policy, charge, issue, meter_thread, valid_link
 from octop.infra.a2a.dashboard_store import DashboardStore
@@ -118,17 +119,29 @@ class Published:
 class Publications:
     def __init__(self, server: Any):
         self.server = server
+        self.private: FastAPI | None = None
         self.live: dict[tuple[str, str], Published] = {}
         self.lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
+        manager = getattr(self.server, "tailscale_manager", None)
+        sharing = manager.sharing if manager and self.private else None
+        if sharing:
+            private = self.private
+            assert private is not None
+            sharing.listener = lambda: listen(private, sharing)
+            await sharing.refresh()
         runtime = getattr(self.server, "app_runtime", None)
         if runtime and hasattr(runtime.agent_registry, "remote_peers"):
             runtime.agent_registry.remote_peers.local_app = app
+            runtime.agent_registry.remote_peers.sharing = sharing
         try:
             yield
         finally:
+            if sharing:
+                sharing.listener = None
+                await sharing.close()
             for service in list(self.live.values()):
                 service.executor.preserving = True
                 await service.stack.aclose()
@@ -172,6 +185,7 @@ class Publications:
         skills: list[str],
         policy: Policy,
         pair: bool,
+        tailscale: bool,
     ) -> dict[str, Any]:
         repos = self.server.services.repos
         row = owned(repos, agent, uid)
@@ -198,6 +212,7 @@ class Publications:
                     recipient = target.id
                     record.setdefault("requests", {}).pop(str(target.id), None)
                 links[key] = {
+                    "tailscale": tailscale,
                     "label": label,
                     "skills": skills,
                     "url": url,
@@ -236,6 +251,7 @@ class Publications:
         skills: list[str] | None = None,
         policy: Policy | None = None,
         pair: bool = False,
+        tailscale: bool = False,
     ) -> dict[str, Any]:
         async with self.lock:
             result = await asyncio.to_thread(
@@ -249,6 +265,7 @@ class Publications:
                 skills or [],
                 policy or Policy(),
                 pair,
+                tailscale,
             )
             if action == "renew":
                 return result
@@ -261,9 +278,13 @@ class Publications:
                 await asyncio.to_thread(history.store, repos, row, key, "", None)
             return result
 
-    async def service(self, agent: str, key: str, uid: int | None = None) -> Published | None:
+    async def service(
+        self, agent: str, key: str, uid: int | None = None, *, tailscale: bool | None = None
+    ) -> Published | None:
         async with self.lock:
             found = await asyncio.to_thread(self._lookup, agent, key)
+            if found and tailscale is not None and bool(found[1].get("tailscale")) != tailscale:
+                return None
             previous = self.live.get((agent, key))
             if previous and (not found or previous.revision != found[1]["revision"]):
                 self.live.pop((agent, key))
@@ -308,7 +329,7 @@ class Publications:
             return
         agent, key = scope["path_params"]["agent_id"], scope["path_params"]["key_id"]
         try:
-            service = await self.service(agent, key)
+            service = await self.service(agent, key, tailscale=scope["app"] is self.private)
         except (ValueError, OctopError):
             service = None
         if not service:

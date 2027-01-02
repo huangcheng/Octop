@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,6 +20,8 @@ from google.protobuf.json_format import MessageToDict, ParseDict
 
 from octop.infra.a2a import supports_v1
 from octop.infra.a2a.signing import verify_card
+from octop.infra.tailscale.sharing import Sharing
+from octop.infra.tailscale.transport import is_tailnet
 from octop.infra.utils.ssrf_guard import PinnedIPTransport, _resolve_validated_ip
 
 BINDINGS = ("JSONRPC", "HTTP+JSON", "GRPC")
@@ -51,6 +54,46 @@ _OPERATIONS = {
 METHODS = ("GetAgentCard", *_OPERATIONS)
 
 
+def peer_headers(values: dict[str, str] | None) -> dict[str, str]:
+    """Allow bounded, single-valued application headers, never proxy controls."""
+    if values is None:
+        return {}
+    if not isinstance(values, dict) or len(values) > 8:
+        raise ValueError("Invalid A2A headers")
+    result: dict[str, str] = {}
+    for name, value in values.items():
+        key = name.lower()
+        if (
+            not re.fullmatch(r"x-[a-z0-9][a-z0-9-]{0,61}", key, re.ASCII)
+            or not name.isascii()
+            or key in result
+            or key.endswith("-bin")
+            or key.startswith(
+                (
+                    "x-forward",
+                    "x-real-",
+                    "x-original-",
+                    "x-rewrite-",
+                    "x-http-",
+                    "x-method-",
+                    "x-proxy-",
+                    "x-host",
+                    "x-envoy-",
+                    "x-remote-",
+                    "x-auth-request-",
+                    "x-a2a-",
+                    "x-grpc-",
+                    "x-accel-",
+                )
+            )
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[!-~](?:[ -~]{0,510}[!-~])?", value)
+        ):
+            raise ValueError("Invalid A2A header")
+        result[key] = value
+    return result
+
+
 def peer_url(value: str) -> httpx.URL:
     url = httpx.URL(value)
     local = url.host in {"127.0.0.1", "localhost", "::1"}
@@ -76,12 +119,21 @@ async def _connect(
     verify_key: bytes | Path | None,
     ca_cert: bytes | None,
     guarded: bool,
+    extra_headers: dict[str, str],
     local_app: Any = None,
+    sharing: Sharing | None = None,
 ) -> AsyncIterator[tuple[Client, pb.AgentCard]]:
     base = peer_url(url)
     # Dashboard addresses are supplied by users of a shared server. Keep the
     # validated address fixed for discovery and all subsequent operations.
-    pin = await _resolve_validated_ip(str(base)) if guarded and local_app is None else None
+    private = guarded and is_tailnet(str(base))
+    if private and (not sharing or local_app is not None):
+        raise ValueError("Tailscale unavailable")
+    pin = (
+        await _resolve_validated_ip(str(base))
+        if guarded and local_app is None and not private
+        else None
+    )
 
     async def check_endpoint(request: httpx.Request) -> None:
         target = request.url
@@ -112,7 +164,7 @@ async def _connect(
             )
         return grpc.aio.insecure_channel(address)
 
-    headers = {"A2A-Version": "1.0"}
+    headers = {"A2A-Version": "1.0", **extra_headers}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     verify = (
@@ -121,7 +173,10 @@ async def _connect(
         else True
     )
     transport: dict[str, Any] = {}
-    if local_app is not None:
+    if private:
+        assert sharing
+        transport["transport"] = await sharing.transport(str(base))
+    elif local_app is not None:
         transport["transport"] = httpx.ASGITransport(app=local_app)
     elif pin:
         transport["transport"] = PinnedIPTransport(base.raw_host.decode("ascii"), pin)
@@ -141,7 +196,7 @@ async def _connect(
             i.protocol_binding
             for i in card.supported_interfaces
             if i.protocol_binding in BINDINGS
-            and (local_app is None or i.protocol_binding != "GRPC")
+            and ((local_app is None and not private) or i.protocol_binding != "GRPC")
             and (not binding or i.protocol_binding == binding)
             and supports_v1(i.protocol_version)
         ]
@@ -167,12 +222,17 @@ async def call(
     grpc_port: int | None = None,
     verify_key: bytes | Path | None = None,
     ca_cert: bytes | None = None,
+    headers: dict[str, str] | None = None,
     guarded: bool = False,
     local_app: Any = None,
+    sharing: Sharing | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run a named A2A operation, taking and returning protobuf JSON objects."""
     if method not in METHODS:
         raise ValueError("Unknown A2A method")
+    extra_headers = peer_headers(headers)
+    if extra_headers and local_app is not None:
+        raise ValueError("Custom headers require an external peer")
     stream = method in ("SendStreamingMessage", "SubscribeToTask")
     async with _connect(
         url,
@@ -182,8 +242,10 @@ async def call(
         grpc_port=grpc_port,
         verify_key=verify_key,
         ca_cert=ca_cert,
+        extra_headers=extra_headers,
         guarded=guarded,
         local_app=local_app,
+        sharing=sharing,
     ) as (client, card):
         if method == "GetAgentCard":
             yield MessageToDict(card)
@@ -195,9 +257,10 @@ async def call(
         # Tenant belongs to the selected interface. The SDK populates it from
         # the card, but otherwise allows an arbitrary override in the payload.
         request.ClearField("tenant")
-        context = ClientCallContext(
-            timeout=120, service_parameters={"authorization": f"Bearer {token}"} if token else {}
-        )
+        parameters = dict(extra_headers)
+        if token:
+            parameters["authorization"] = f"Bearer {token}"
+        context = ClientCallContext(timeout=120, service_parameters=parameters)
         invoke = getattr(client, operation)
         if operation in ("send_message", "subscribe"):
             async for event in invoke(request, context=context):

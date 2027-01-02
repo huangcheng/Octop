@@ -270,10 +270,13 @@ def _install_exception_handlers(app: FastAPI) -> None:
 
 
 def build_app(server: OctopServer) -> FastAPI:
+    from octop.api import a2a_routing
     from octop.api.a2a_publications import Publications
+    from octop.api.a2a_tailnet import private_app
     from octop.api.routers import a2a
 
     publications = Publications(server)
+    publications.private = private_app(server, publications, a2a.public)
     cfg = server.services.config if server.services else getattr(server, "config", None)
     enable_dashboard = cfg.enable_dashboard if cfg else True
     enable_api_docs = cfg.enable_api_docs if cfg else False
@@ -292,6 +295,7 @@ def build_app(server: OctopServer) -> FastAPI:
     configure_openapi(app)
     app.state.octop_server = server
     app.state.publications = publications
+    app.include_router(a2a_routing.public)
     app.include_router(a2a.public)
     app.mount("/a2a/{agent_id}/{key_id}", publications)
     app.state.active_theme = cfg.theme if cfg else DEFAULT_THEME

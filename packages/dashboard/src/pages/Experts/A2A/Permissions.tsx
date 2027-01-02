@@ -32,6 +32,7 @@ export function defaults(expert: Profile, draft?: Draft): Policy {
 }
 
 export function Permissions({
+  tailscale,
   expert,
   value,
   change,
@@ -40,6 +41,7 @@ export function Permissions({
 }: {
   expert: Profile;
   value: Policy;
+  tailscale?: boolean;
   change: (p: Policy) => void;
   pair: boolean;
   delivery: (flag: boolean) => void;
@@ -176,7 +178,7 @@ export function Permissions({
           }))}
         />
       </label>
-      {pair && (
+      {pair && !tailscale && (
         <label className="block space-y-1">
           <span>{t("a2a.recipient")}</span>
           <Input
